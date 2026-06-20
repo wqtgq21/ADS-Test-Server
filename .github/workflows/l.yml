@@ -1,91 +1,108 @@
-name: Twitch 自动注册
+name: CDK 挖矿任务
 
 on:
-  # 手动触发（只需要设置Job数量和前端IP，每个Job固定注册20个账号）
   workflow_dispatch:
     inputs:
-      jobs:
-        description: "并行 GitHub Job 数（多个 runner 同时跑，每个Job注册20个账号）"
-        required: false
-        default: "1"
-      front_ip:
-        description: "前端管理系统 IP（如 8.138.198.37）"
-        required: false
-        default: "8.138.198.37"
+      FRONT_IP:
+        description: '前端服务器 IP 地址'
+        required: true
+        type: string
+      THREAD:
+        description: '每个 Job 内的线程数量'
+        required: true
+        type: string
+      JOB_COUNT:
+        description: '并行 Job 数量'
+        required: true
+        type: string
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.gen.outputs.matrix }}
-      per_job: ${{ steps.gen.outputs.per_job }}
+      front-ip: ${{ steps.config.outputs.front-ip }}
+      thread-count: ${{ steps.config.outputs.thread-count }}
+      job-count: ${{ steps.config.outputs.job-count }}
+      job-indices: ${{ steps.config.outputs.job-indices }}
     steps:
-      - name: 生成并行 matrix
-        id: gen
+      - name: 解析参数
+        id: config
         run: |
-          njobs="${{ github.event.inputs.jobs || '1' }}"
-          # 每个Job固定注册20个账号
-          PER_JOB=20
-          python3 -c "
-          import json
-          j = max(1, int('$njobs'))
-          print('matrix=' + json.dumps(list(range(j))))
-          print('per_job=' + str($PER_JOB))
-          " >> "$GITHUB_OUTPUT"
+          IP="${{ github.event.inputs.FRONT_IP }}"
+          TH="${{ github.event.inputs.THREAD }}"
+          JC="${{ github.event.inputs.JOB_COUNT }}"
 
-  register:
+          if [ -z "$IP" ]; then
+            echo "错误: FRONT_IP 不能为空"
+            exit 1
+          fi
+          if ! [[ "$TH" =~ ^[0-9]+$ ]] || [ "$TH" -lt 1 ]; then
+            echo "错误: THREAD 不合法 ($TH)"
+            exit 1
+          fi
+          if ! [[ "$JC" =~ ^[0-9]+$ ]] || [ "$JC" -lt 1 ]; then
+            echo "错误: JOB_COUNT 不合法 ($JC)"
+            exit 1
+          fi
+
+          echo "front-ip=${IP}" >> $GITHUB_OUTPUT
+          echo "thread-count=${TH}" >> $GITHUB_OUTPUT
+          echo "job-count=${JC}" >> $GITHUB_OUTPUT
+
+          INDICES=$(python3 -c "import json; print(json.dumps(list(range(int('$JC')))))")
+          echo "job-indices=${INDICES}" >> $GITHUB_OUTPUT
+
+  worker:
     needs: prepare
-    runs-on: windows-latest
-    timeout-minutes: 90
+    runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
       matrix:
-        job_index: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    env:
-      # 强制 Python 使用 UTF-8，避免 Windows CI 把中文日志转义成 \uXXXX
-      PYTHONUTF8: "1"
-      PYTHONIOENCODING: "utf-8"
+        idx: ${{ fromJson(needs.prepare.outputs.job-indices) }}
+      fail-fast: false
+      max-parallel: 10
 
     steps:
-      - name: 拉取私人仓库主程序
+      - name: 检出代码
         uses: actions/checkout@v4
-        with:
-          repository: ${{ secrets.PRIVATE_REPO }}
-          token: ${{ secrets.PRIVATE_TOKEN }}
-          path: app
 
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
-      - name: 安装依赖与浏览器
-        run: |
-          cd app
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          python -m patchright install chromium
-
-      - name: 运行注册 (Job ${{ matrix.job_index }})
+      - name: 拉取执行脚本
         env:
-          # 每个 Job 固定注册20个账号
-          REGISTER_COUNT: ${{ needs.prepare.outputs.per_job }}
-          # 每个 Job 内并发线程数固定为3
-          REG_THREADS: "3"
-          FRONT_IP: ${{ github.event.inputs.front_ip || '8.138.198.37' }}
-          UPLOAD_TO_API: "true"
-          API_TOKEN: ${{ secrets.API_TOKEN }}
-          PROXY: ${{ secrets.PROXY }}
-          MAIL_API_URL: ${{ secrets.MAIL_API_URL }}
-          MAIL_DOMAINS: ${{ secrets.MAIL_DOMAINS }}
-          PREFIX: ${{ secrets.PREFIX }}
-          PASSWORD: ${{ secrets.PASSWORD }}
-        run: python app/main.py
+          REPO_PAT: ${{ secrets.PRIVATE_REPO_PAT }}
+        run: |
+          git clone --quiet --depth 1 \
+            "https://x-access-token:${REPO_PAT}@github.com/xbox-cn/Tw_Cdk.git" \
+            _runner
 
-      - name: 上传日志产物
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: logs-${{ github.run_id }}-job${{ matrix.job_index }}
-          path: app/logs/
-          retention-days: 7
+      - name: 安装 Python 依赖
+        run: |
+          pip install --upgrade pip
+          pip install httpx
+
+      - name: 执行 CDK 挖矿（Job #${{ matrix.idx }}）
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          cd _runner
+          python3 -u main.py ${{ needs.prepare.outputs.front-ip }} ${{ needs.prepare.outputs.thread-count }} 2>&1 | while IFS= read -r line; do
+            if [[ "$line" =~ CDK[[:space:]]*[=:][[:space:]]*([A-Z0-9][A-Z0-9-]+) ]]; then
+              echo "::add-mask::${BASH_REMATCH[1]}"
+            fi
+            echo "$line"
+          done
+
+  summary:
+    needs: [prepare, worker]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: 完成
+        run: |
+          echo "全部 CDK 挖矿任务执行完毕。"
+          echo "FRONT_IP: ${{ needs.prepare.outputs.front-ip }}"
+          echo "线程数: ${{ needs.prepare.outputs.thread-count }}"
+          echo "Job 数: ${{ needs.prepare.outputs.job-count }}"
